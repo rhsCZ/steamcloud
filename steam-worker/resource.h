@@ -4,7 +4,7 @@
 
 #define IDR_STEAMDLL                     101
 
-// Další výchozí hodnoty pro nové objekty
+// DalÅ¡Ã­ vÃ½chozÃ­ hodnoty pro novÃ© objekty
 // 
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
