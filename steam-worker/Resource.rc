@@ -13,7 +13,7 @@
 #undef APSTUDIO_READONLY_SYMBOLS
 
 /////////////////////////////////////////////////////////////////////////////
-// √àe≈°tina (√àesk√° republika) resources
+// »eötina (»esk· republika) resources
 
 #if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_CSY)
 LANGUAGE LANG_CZECH, SUBLANG_DEFAULT
@@ -51,8 +51,8 @@ END
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,8,0,0
- PRODUCTVERSION 2,8,0,0
+ FILEVERSION 2,9,0,0
+ PRODUCTVERSION 2,9,0,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -69,12 +69,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "rhsCZ"
             VALUE "FileDescription", "Steam backend worker to communicate with steam API"
-            VALUE "FileVersion", "2.8.0.0"
+            VALUE "FileVersion", "2.9.0.0"
             VALUE "InternalName", "steam-worker.exe"
             VALUE "LegalCopyright", "Copyright (C) 2025"
             VALUE "OriginalFilename", "steam-worker.exe"
             VALUE "ProductName", "Steam backend worker"
-            VALUE "ProductVersion", "2.8.0.0"
+            VALUE "ProductVersion", "2.9.0.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -83,7 +83,10 @@ BEGIN
     END
 END
 
-#endif
+#endif    // »eötina (»esk· republika) resources
+/////////////////////////////////////////////////////////////////////////////
+
+
 
 #ifndef APSTUDIO_INVOKED
 /////////////////////////////////////////////////////////////////////////////

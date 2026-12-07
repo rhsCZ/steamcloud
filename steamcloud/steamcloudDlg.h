@@ -10,7 +10,6 @@
 #include <sstream>
 #include <iterator>
 #include <thread>
-#include <tlhelp32.h>
 #include <WinUser.h>
 #include <algorithm>
 #include <map>
@@ -81,34 +80,19 @@ private:
 	uint64_t m_quotaUsed = 0;
 	uint64_t m_quotaTotal = 0;
 	uint64_t m_quotaAvailable = 0;
-	bool pipeconnected = false;
-	bool m_brokenPipe = false;
-	bool m_statusrequestpipe = false;
-	bool m_statusresponsepipe = false;
-	bool m_RequestThreadEnabled = false;
-	bool m_ResponseThreadEnabled = false;
-	bool m_RequestThreadRunning = false;
-	bool m_ResponseThreadRunning = false;
-	bool m_RequestThreadWaiting = false;
-	bool m_ResponseThreadWaiting = false;
 	std::atomic<bool> active = false;
+	std::atomic<bool> m_closing = false;
+	std::thread m_actionThread;
 	bool clearing = false;
 	int m_nSortedColumn = -1;
 	bool m_bSortAscending = true;
 	bool firstRun = true;
-	std::mutex m_pipeIoMutex;
 	std::mutex m_dataMutex;
-	void RequestPipeThread();
-	void ResponsePipeThread();
-	thread m_RequestpipeThread;
-	thread m_ResponsepipeThread;
 	std::vector<FileRow> m_fileRowData;
 	afx_msg void OnLvnColumnClickListFiles(NMHDR* pNMHDR, LRESULT* pResult);
 	afx_msg LRESULT OnTrayNotify(WPARAM wParam, LPARAM lParam);
 	//PFNLVCOMPARE CompareFunc(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort);
 	static int CALLBACK CompareFunc(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort);
-	DWORD GetProcessPIDByName(const wchar_t* name);
-	void KillAllSteamWorkerProcesses();
 	LRESULT OnUpdateList(WPARAM wParam, LPARAM lParam);
 	void RefreshListFromData();
 	LRESULT OnUpdateQuota(WPARAM wParam, LPARAM lParam);
@@ -124,10 +108,13 @@ private:
 	void PostAsyncMessage(const CString& title, const CString& text, UINT flags = MB_OK | MB_TOPMOST);
 	bool TryBeginAction();
 	void EndAction();
-	bool IsWorkerProcessAlive() const;
-	void ClosePipeHandles();
-	void CloseWorkerProcessHandle();
-	void ShutdownWorkerProcess(bool showErrorMessages);
+	DWORD PrepareWorker(CString& workerPath);
+	DWORD StartWorker(CString& diagnostic);
+	bool ConnectWorker(int appid, CString& diagnostic);
+	DWORD ExchangeWorkerMessage(const std::string& command, DWORD timeoutMs,
+		std::string& response, const wchar_t*& failedStage);
+	bool StopWorker(bool graceful);
+	void CleanWorkerDirectory();
 
 // Construction
 public:
@@ -163,9 +150,11 @@ public:
 	std::vector<CString> m_appidList_orig;
 	std::map<char, CString> m_appidMap;
 	string m_appList_keyOrder;
-	HANDLE m_hRequestPipe = NULL;
-	HANDLE m_hResponsePipe = NULL;
-	HANDLE m_hWorkerProcess = NULL;
+	HANDLE m_workerPipe = INVALID_HANDLE_VALUE;
+	HANDLE m_workerProcess = nullptr;
+	CString m_workerDirectory;
+	CString m_workerPath;
+	int m_workerAppId = 0;
 	void LoadComboBoxHistory();
 	void SaveComboBoxHistory();
 	void UpdateAppIdHistoryFromInput();
@@ -189,7 +178,7 @@ public:
 	afx_msg void OnBnClickedExit();
 	bool trayenable = false;
 	bool minimizeen = false;
-	bool init = false;
+	std::atomic<bool> init = false;
 	int sizeunit = 0;
 	//SteamAPICallCompleted_t steamcall;
 	CButton* trayen = nullptr;
@@ -226,9 +215,7 @@ public:
 	void GetFiles();
 	void Clearlist();
 	void UpdateFileSizesDisplay();
-	bool SendCommandAndReadResponse(const std::string& command, ULONGLONG timeoutMs, std::string& response);
-	bool EnsureWorkerIdle(std::wstring& statusMessage);
-	bool ReadFromPipeWithTimeout(ULONGLONG timeoutMs, std::string& output);
+	bool SendCommandAndReadResponse(const std::string& command, DWORD timeoutMs, std::string& response);
 	afx_msg void OnBnClickedRefresh();
 	afx_msg void OnBnClickedDisconnect();
 	afx_msg void OnBnClickedBytes();
@@ -420,7 +407,10 @@ static bool ExtractResourceToFile(HINSTANCE hInstance, LPCWSTR resourceName, LPC
 	if (hFile == INVALID_HANDLE_VALUE) return false;
 
 	DWORD written = 0;
-	BOOL result = WriteFile(hFile, pData, size, &written, NULL);
+	const BOOL result = WriteFile(hFile, pData, size, &written, NULL);
+	const DWORD error = !result ? GetLastError() : ERROR_WRITE_FAULT;
 	CloseHandle(hFile);
-	return result && written == size;
+	if (result && written == size) return true;
+	SetLastError(error);
+	return false;
 }

@@ -7,9 +7,10 @@
 #include "prompt.h"
 //#include <thread>
 #include <fstream>
+#include <charconv>
 #include <chrono>
 #include <thread>
-#include <Windows.h>
+#include "../worker_pipe.h"
 
 DWORD g_BytesTransferred = 0;
 void CsteamcloudDlg::Clearlist()
@@ -53,10 +54,10 @@ int CALLBACK CsteamcloudDlg::CompareFunc(LPARAM lParam1, LPARAM lParam2, LPARAM 
 		result = row1->name.CompareNoCase(row2->name);
 		break;
 	case 1: // Timestamp
-		result = static_cast<int>(row2->timestamp - row1->timestamp); // nejnovější > nejstarší
+		result = static_cast<int>(row2->timestamp - row1->timestamp); // newer > older
 		break;
 	case 2: // Size
-		result = row2->size - row1->size; // větší > menší
+		result = row2->size - row1->size; // bigger > smaller
 		break;
 	default:
 		break;
@@ -65,118 +66,89 @@ int CALLBACK CsteamcloudDlg::CompareFunc(LPARAM lParam1, LPARAM lParam2, LPARAM 
 	return info->ascending ? result : -result;
 }
 
-bool CsteamcloudDlg::ReadFromPipeWithTimeout(ULONGLONG timeoutMs, std::string& output)
-{
-	const DWORD interval = 100; // 100ms polling
-	ULONGLONG startTime = GetTickCount64();
-	char buffer[8192] = {};
-	DWORD totalRead = 0;
+namespace {
 
-	while (GetTickCount64() - startTime < timeoutMs)
-	{
-		DWORD bytesAvailable = 0;
-		if (PeekNamedPipe(m_hResponsePipe, NULL, 0, NULL, &bytesAvailable, NULL) && bytesAvailable > 0)
-		{
-			DWORD bytesRead = 0;
-			if (ReadFile(m_hResponsePipe, buffer, sizeof(buffer) - 1, &bytesRead, NULL) && bytesRead > 0)
-			{
-				buffer[bytesRead] = '\0';
-				output = buffer;
-				return true;
-			}
+CString WorkerError(const wchar_t* stage, DWORD error)
+{
+	CString message;
+	message.Format(L"%s (Windows error %lu).", stage, error);
+	return message;
+}
+
+bool IsRetryableWorkerError(DWORD error)
+{
+	return error == ERROR_TIMEOUT || error == ERROR_BROKEN_PIPE ||
+		error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_NO_DATA ||
+		error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+}
+
+CString NewWorkerId()
+{
+	GUID id{};
+	if (FAILED(CoCreateGuid(&id))) return {};
+	wchar_t text[40] = {};
+	StringFromGUID2(id, text, _countof(text));
+	return text;
+}
+
+}
+
+DWORD CsteamcloudDlg::ExchangeWorkerMessage(const std::string& command, DWORD timeoutMs,
+	std::string& response, const wchar_t*& failedStage)
+{
+	failedStage = L"Writing the worker request failed";
+	if (m_workerPipe == INVALID_HANDLE_VALUE) return ERROR_PIPE_NOT_CONNECTED;
+	const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+	const DWORD written = WorkerPipe::WriteMessage(m_workerPipe, deadline, command, m_workerProcess);
+	if (written != ERROR_SUCCESS) return written;
+	failedStage = L"Reading the worker response failed";
+	return WorkerPipe::ReadMessage(m_workerPipe, deadline, response, m_workerProcess);
+}
+
+bool CsteamcloudDlg::SendCommandAndReadResponse(const std::string& command,
+	DWORD timeoutMs, std::string& response)
+{
+	const wchar_t* stage = nullptr;
+	DWORD error = ExchangeWorkerMessage(command, timeoutMs, response, stage);
+	if (error == ERROR_SUCCESS) return true;
+	if (m_closing) return false;
+
+	const int appid = m_workerAppId;
+	CString message = WorkerError(stage, error);
+	CString recoveryError;
+	if (appid > 0 && ConnectWorker(appid, recoveryError)) {
+		if (command == "list" || command == "quota") {
+			error = ExchangeWorkerMessage(command, timeoutMs, response, stage);
+			if (error == ERROR_SUCCESS) return true;
+			message = WorkerError(stage, error);
+			StopWorker(false);
 		}
-		Sleep(interval);
+		else {
+			// The worker may have completed the operation before the response was lost.
+			message += L"\n\nSteam Cloud reconnected. The previous operation was not confirmed. "
+				L"Check its result before retrying.";
+			PostAsyncMessage(L"Worker communication", message, MB_OK | MB_ICONERROR | MB_TOPMOST);
+			return false;
+		}
 	}
+	init = false;
+	PostMessage(WM_DISABLE_CONTROL);
+	PostMessage(WM_CLEAR_LIST);
+	if (!recoveryError.IsEmpty()) message += L"\n\n" + recoveryError;
+	PostAsyncMessage(L"Worker communication", message, MB_OK | MB_ICONERROR | MB_TOPMOST);
 	return false;
 }
 
-bool CsteamcloudDlg::SendCommandAndReadResponse(const std::string& command, ULONGLONG timeoutMs, std::string& response)
-{
-	std::lock_guard<std::mutex> lock(m_pipeIoMutex);
-	if (!m_hRequestPipe || m_hRequestPipe == INVALID_HANDLE_VALUE ||
-		!m_hResponsePipe || m_hResponsePipe == INVALID_HANDLE_VALUE)
-	{
-		return false;
-	}
-
-	DWORD bytesWritten = 0;
-	if (!WriteFile(m_hRequestPipe, command.c_str(), static_cast<DWORD>(command.size()), &bytesWritten, NULL))
-	{
-		return false;
-	}
-
-	return ReadFromPipeWithTimeout(timeoutMs, response);
-}
-
-bool CsteamcloudDlg::EnsureWorkerIdle(std::wstring& statusMessage)
-{
-	std::string response;
-	if (!SendCommandAndReadResponse("status\n", 4000, response))
-	{
-		statusMessage = L"Worker status is unavailable (pipe timeout or write failure).";
-		return false;
-	}
-
-	try
-	{
-		auto parsed = json::parse(response);
-		if (!parsed.is_array() || parsed.empty())
-		{
-			statusMessage = L"Worker returned invalid status response.";
-			return false;
-		}
-
-		const auto& first = parsed[0];
-		const std::string status = first.value("status", "");
-		if (status == "idle")
-		{
-			return true;
-		}
-
-		if (status == "working" || status == "busy")
-		{
-			const std::string operation = first.value("operation", "unknown");
-			CStringW msg;
-			msg.Format(L"Worker is currently busy (%S). Please wait and try again.", operation.c_str());
-			statusMessage = std::wstring(msg);
-			return false;
-		}
-
-		CStringW msg;
-		msg.Format(L"Worker status is '%S'. Please wait and try again.", status.c_str());
-		statusMessage = std::wstring(msg);
-		return false;
-	}
-	catch (...)
-	{
-		statusMessage = L"Worker returned malformed status JSON.";
-		return false;
-	}
-}
 void CsteamcloudDlg::GetFiles()
 {
-	if (!TryBeginAction()) return;
+	if (!init || !TryBeginAction()) return;
 	while(clearing)
 	{
 		Sleep(100); // Wait until the clearing operation is finished
 	}
-	thread([this]() {
-		if (!m_hResponsePipe || m_hResponsePipe == INVALID_HANDLE_VALUE) {
-			PostAsyncMessage(L"Error", L"Pipe's not open.", MB_OK | MB_ICONERROR | MB_TOPMOST);
-			EndAction();
-			return;
-		}
-
-		std::wstring statusMessage;
-		if (!EnsureWorkerIdle(statusMessage)) {
-			PostAsyncMessage(L"Worker busy", statusMessage.c_str(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-			EndAction();
-			return;
-		}
-
+	m_actionThread = std::thread([this]() {
 		std::string listJsonStr;
-		if (!SendCommandAndReadResponse("list\n", 10000, listJsonStr)) {
-			PostAsyncMessage(L"Error", L"Unable to write 'list to pipe'", MB_OK | MB_ICONERROR | MB_TOPMOST);
+		if (!SendCommandAndReadResponse("list", 10000, listJsonStr)) {
 			EndAction();
 			return;
 		}
@@ -213,8 +185,7 @@ void CsteamcloudDlg::GetFiles()
 		}
 
 		std::string quotaJsonStr;
-		if (!SendCommandAndReadResponse("quota\n", 5000, quotaJsonStr)) {
-			PostAsyncMessage(L"Error", L"Cannot write the 'quota' command to pipe.", MB_OK | MB_ICONERROR | MB_TOPMOST);
+		if (!SendCommandAndReadResponse("quota", 5000, quotaJsonStr)) {
 			EndAction();
 			return;
 		}
@@ -248,7 +219,7 @@ void CsteamcloudDlg::GetFiles()
 		PostMessage(WM_UPDATE_QUOTA, 0, 0);
 		PostMessage(WM_UPDATE_LIST, 0, 0);
 		EndAction();
-	}).detach();
+	});
 }
 
 
@@ -407,13 +378,16 @@ void CsteamcloudDlg::PostAsyncMessage(const CString& title, const CString& text,
 	payload->title = title;
 	payload->text = text;
 	payload->flags = flags;
-	PostMessage(WM_SHOW_ASYNC_MESSAGE, 0, reinterpret_cast<LPARAM>(payload));
+	if (!PostMessage(WM_SHOW_ASYNC_MESSAGE, 0, reinterpret_cast<LPARAM>(payload))) {
+		delete payload;
+	}
 }
 
 bool CsteamcloudDlg::TryBeginAction()
 {
-	bool expected = false;
-	return active.compare_exchange_strong(expected, true);
+	if (m_closing || active.exchange(true)) return false;
+	if (m_actionThread.joinable()) m_actionThread.join();
+	return true;
 }
 
 void CsteamcloudDlg::EndAction()
@@ -421,72 +395,222 @@ void CsteamcloudDlg::EndAction()
 	active.store(false);
 }
 
-bool CsteamcloudDlg::IsWorkerProcessAlive() const
+DWORD CsteamcloudDlg::PrepareWorker(CString& workerPath)
 {
-	if (!m_hWorkerProcess) {
+	if (m_workerDirectory.IsEmpty()) {
+		wchar_t tempPath[MAX_PATH] = {};
+		const DWORD length = GetTempPathW(_countof(tempPath), tempPath);
+		if (length == 0) return GetLastError();
+		if (length >= _countof(tempPath)) return ERROR_INSUFFICIENT_BUFFER;
+		const CString id = NewWorkerId();
+		if (id.IsEmpty()) return ERROR_GEN_FAILURE;
+		const CString directory = CString(tempPath) + L"steamcloud-" + id;
+		if (!CreateDirectoryW(directory, nullptr)) return GetLastError();
+		m_workerDirectory = directory;
+	}
+
+	if (m_workerPath.IsEmpty()) {
+		wchar_t modulePath[MAX_PATH] = {};
+		const DWORD length = GetModuleFileNameW(nullptr, modulePath, _countof(modulePath));
+		if (length == 0) return GetLastError();
+		if (length >= _countof(modulePath)) return ERROR_INSUFFICIENT_BUFFER;
+		const CString exePath(modulePath);
+		const CString sibling = exePath.Left(exePath.ReverseFind(L'\\') + 1) + L"steam-worker.exe";
+		const DWORD attributes = GetFileAttributesW(sibling);
+		if (attributes != INVALID_FILE_ATTRIBUTES) {
+			if (attributes & FILE_ATTRIBUTE_DIRECTORY) return ERROR_DIRECTORY;
+			m_workerPath = sibling;
+		}
+		else {
+			const DWORD error = GetLastError();
+			if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return error;
+			m_workerPath = m_workerDirectory + L"\\steam-worker.exe";
+		}
+	}
+
+	workerPath = m_workerPath;
+	const DWORD attributes = GetFileAttributesW(workerPath);
+	if (attributes != INVALID_FILE_ATTRIBUTES) return ERROR_SUCCESS;
+	const DWORD pathError = GetLastError();
+	if ((pathError != ERROR_FILE_NOT_FOUND && pathError != ERROR_PATH_NOT_FOUND)
+		|| workerPath != m_workerDirectory + L"\\steam-worker.exe") {
+		return pathError;
+	}
+	const CString stagingPath = workerPath + L".tmp";
+	if (!ExtractResourceToFile(AfxGetInstanceHandle(), MAKEINTRESOURCE(IDR_WORKER), RT_RCDATA, stagingPath)) {
+		const DWORD error = GetLastError();
+		DeleteFileW(stagingPath);
+		return error ? error : ERROR_RESOURCE_DATA_NOT_FOUND;
+	}
+	if (!MoveFileExW(stagingPath, workerPath, 0)) {
+		const DWORD error = GetLastError();
+		DeleteFileW(stagingPath);
+		return error;
+	}
+	return ERROR_SUCCESS;
+}
+
+DWORD CsteamcloudDlg::StartWorker(CString& diagnostic)
+{
+	CString workerPath;
+	DWORD error = PrepareWorker(workerPath);
+	if (error != ERROR_SUCCESS) {
+		diagnostic = WorkerError(L"Preparing steam-worker.exe failed", error);
+		return error;
+	}
+
+	const CString id = NewWorkerId();
+	if (id.IsEmpty()) {
+		diagnostic = L"Creating a worker session ID failed.";
+		return ERROR_GEN_FAILURE;
+	}
+	const CString pipeName = L"\\\\.\\pipe\\SteamCloudWorker-" + id;
+	m_workerPipe = CreateNamedPipeW(pipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+		FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE |
+		PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 8192, 8192, 0, nullptr);
+	if (m_workerPipe == INVALID_HANDLE_VALUE) {
+		error = GetLastError();
+		diagnostic = WorkerError(L"Creating the worker pipe failed", error);
+		return error;
+	}
+
+	CString commandLine;
+	commandLine.Format(L"\"%s\" --pipe \"%s\" \"%s\"", workerPath.GetString(),
+		pipeName.GetString(), m_workerDirectory.GetString());
+	STARTUPINFOW startup = { sizeof(startup) };
+	PROCESS_INFORMATION process = {};
+	const BOOL started = CreateProcessW(workerPath, commandLine.GetBuffer(), nullptr, nullptr,
+		FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+	error = started ? ERROR_SUCCESS : GetLastError();
+	commandLine.ReleaseBuffer();
+	if (!started) {
+		diagnostic = WorkerError(L"Starting steam-worker.exe failed", error);
+		return error;
+	}
+	m_workerProcess = process.hProcess;
+	CloseHandle(process.hThread);
+
+	const ULONGLONG deadline = GetTickCount64() + 10000;
+	WorkerPipe::PendingIo io;
+	if (!io.operation.hEvent) {
+		error = GetLastError();
+		diagnostic = WorkerError(L"Creating the worker connection event failed", error);
+		return error;
+	}
+
+	DWORD transferred = 0;
+	const BOOL connected = ConnectNamedPipe(m_workerPipe, &io.operation);
+	error = io.Complete(m_workerPipe, connected, deadline, transferred, m_workerProcess);
+	if (error != ERROR_SUCCESS && error != ERROR_PIPE_CONNECTED) {
+		diagnostic = WorkerError(L"Waiting for steam-worker.exe to connect failed", error);
+		return error;
+	}
+
+	ULONG clientPid = 0;
+	if (!GetNamedPipeClientProcessId(m_workerPipe, &clientPid) || clientPid != process.dwProcessId) {
+		diagnostic = L"The worker pipe was opened by a different process.";
+		return ERROR_ACCESS_DENIED;
+	}
+
+	std::string hello;
+	error = WorkerPipe::ReadMessage(m_workerPipe, deadline, hello, m_workerProcess);
+	if (error != ERROR_SUCCESS) {
+		diagnostic = WorkerError(L"Waiting for the worker startup response failed", error);
+		return error;
+	}
+	if (hello != WorkerPipe::ReadyMessage) {
+		constexpr size_t prefixLength = sizeof(WorkerPipe::DllFailurePrefix) - 1;
+		if (hello.compare(0, prefixLength, WorkerPipe::DllFailurePrefix) == 0) {
+			const char* end = hello.data() + hello.size();
+			const auto parsed = std::from_chars(hello.data() + prefixLength, end, error);
+			if (parsed.ec == std::errc{} && parsed.ptr == end && error != ERROR_SUCCESS) {
+				diagnostic = WorkerError(L"Preparing the Steam API DLL failed", error);
+				return error;
+			}
+		}
+		diagnostic = L"The worker returned an unexpected startup response.";
+		return ERROR_INVALID_DATA;
+	}
+	return ERROR_SUCCESS;
+}
+
+bool CsteamcloudDlg::ConnectWorker(int appid, CString& diagnostic)
+{
+	if (!StopWorker(false)) {
+		diagnostic = L"The previous worker is still shutting down. Try Connect again.";
 		return false;
 	}
 
-	return WaitForSingleObject(m_hWorkerProcess, 0) == WAIT_TIMEOUT;
+	constexpr DWORD retryDelays[] = { 750, 2500 };
+	for (size_t attempt = 0; !m_closing; ++attempt) {
+		DWORD error = StartWorker(diagnostic);
+		if (error == ERROR_SUCCESS) {
+			std::string response;
+			const wchar_t* stage = nullptr;
+			error = ExchangeWorkerMessage("connect " + std::to_string(appid), 8000, response, stage);
+			if (error == ERROR_SUCCESS) {
+				const auto result = json::parse(response, nullptr, false);
+				if (result.is_array() && !result.empty() && result.front().is_object() &&
+					result.front().contains("status") && result.front()["status"].is_string()) {
+					const auto status = result.front()["status"].get<std::string>();
+					if (status == "connected") {
+						m_workerAppId = appid;
+						return true;
+					}
+					diagnostic = L"Steamworks initialization failed: ";
+					diagnostic += CString(CA2W(status.c_str()));
+				}
+				else {
+					diagnostic = L"The worker returned an invalid Steamworks initialization response.";
+				}
+				error = ERROR_INVALID_DATA;
+			}
+			else {
+				diagnostic = WorkerError(stage, error);
+			}
+		}
+
+		if (!StopWorker(false)) {
+			diagnostic += L"\\nThe previous worker is still shutting down.";
+			return false;
+		}
+		if (!IsRetryableWorkerError(error) || attempt == _countof(retryDelays) || m_closing)
+			return false;
+		Sleep(retryDelays[attempt]);
+	}
+	return false;
 }
 
-void CsteamcloudDlg::ClosePipeHandles()
+bool CsteamcloudDlg::StopWorker(bool graceful)
 {
-	std::lock_guard<std::mutex> lock(m_pipeIoMutex);
-	if (m_hRequestPipe && m_hRequestPipe != INVALID_HANDLE_VALUE)
-	{
-		CloseHandle(m_hRequestPipe);
-		m_hRequestPipe = INVALID_HANDLE_VALUE;
-	}
-	if (m_hResponsePipe && m_hResponsePipe != INVALID_HANDLE_VALUE)
-	{
-		CloseHandle(m_hResponsePipe);
-		m_hResponsePipe = INVALID_HANDLE_VALUE;
-	}
-	m_statusrequestpipe = false;
-	m_statusresponsepipe = false;
-}
-
-void CsteamcloudDlg::CloseWorkerProcessHandle()
-{
-	if (m_hWorkerProcess)
-	{
-		CloseHandle(m_hWorkerProcess);
-		m_hWorkerProcess = NULL;
-	}
-}
-
-void CsteamcloudDlg::ShutdownWorkerProcess(bool showErrorMessages)
-{
-	const bool workerWasAlive = IsWorkerProcessAlive();
-	const bool canSendExit =
-		workerWasAlive &&
-		m_hRequestPipe &&
-		m_hRequestPipe != INVALID_HANDLE_VALUE;
-
-	if (canSendExit)
-	{
+	m_workerAppId = 0;
+	if (graceful && m_workerProcess && m_workerPipe != INVALID_HANDLE_VALUE) {
 		std::string response;
-		if (SendCommandAndReadResponse("exit\n", 3000, response))
-		{
-			Sleep(200);
-		}
-		else if (IsWorkerProcessAlive() && showErrorMessages)
-		{
-			PostAsyncMessage(L"Error", L"Unable to write to pipe (exit).", MB_OK | MB_ICONERROR | MB_TOPMOST);
-		}
+		const wchar_t* stage = nullptr;
+		ExchangeWorkerMessage("exit", 3000, response, stage);
 	}
-
-	if (IsWorkerProcessAlive())
-	{
-		if (!TerminateProcess(m_hWorkerProcess, 1) && showErrorMessages)
-		{
-			PostAsyncMessage(L"Error", L"The worker process cannot be terminated manually.", MB_OK | MB_ICONERROR | MB_TOPMOST);
-		}
+	if (m_workerPipe != INVALID_HANDLE_VALUE) {
+		CloseHandle(m_workerPipe);
+		m_workerPipe = INVALID_HANDLE_VALUE;
 	}
+	if (!m_workerProcess) return true;
+	if (WaitForSingleObject(m_workerProcess, 1000) != WAIT_OBJECT_0) {
+		TerminateProcess(m_workerProcess, 1);
+		if (WaitForSingleObject(m_workerProcess, 1000) != WAIT_OBJECT_0) return false;
+	}
+	CloseHandle(m_workerProcess);
+	m_workerProcess = nullptr;
+	return true;
+}
 
-	ClosePipeHandles();
-	CloseWorkerProcessHandle();
+void CsteamcloudDlg::CleanWorkerDirectory()
+{
+	if (m_workerDirectory.IsEmpty()) return;
+	for (const wchar_t* name : { L"steam-worker.exe", L"steam-worker.exe.tmp",
+		L"steam_api.dll", L"steam_api.dll.tmp", L"steam_api64.dll", L"steam_api64.dll.tmp" }) {
+		DeleteFileW(m_workerDirectory + L"\\" + name);
+	}
+	RemoveDirectoryW(m_workerDirectory);
 }
 
 void CsteamcloudDlg::UpdateQuota()
@@ -598,25 +722,6 @@ BOOL CsteamcloudDlg::OnInitDialog()
 	DWORD outdata = 0;
 	BYTE cmp = 1;
 	type = REG_DWORD;
-	m_hRequestPipe = INVALID_HANDLE_VALUE;
-	m_hResponsePipe = INVALID_HANDLE_VALUE;
-	m_RequestThreadEnabled = true;
-	m_ResponseThreadEnabled = true;
-	m_RequestpipeThread = std::thread(&CsteamcloudDlg::RequestPipeThread, this);
-	m_ResponsepipeThread = std::thread(&CsteamcloudDlg::ResponsePipeThread, this);
-	if(m_RequestpipeThread.joinable())
-	{
-		m_RequestpipeThread.detach();
-	}
-	if(m_ResponsepipeThread.joinable())
-	{
-		m_ResponsepipeThread.detach();
-	}
-	//AfxInitRichEdit2();
-	while (!m_RequestThreadRunning || !m_ResponseThreadRunning)
-	{
-		Sleep(10); // Wait for connection threads to start
-	}
 	CsteamcloudDlg::ShowWindow(SW_SHOW);
 	CsteamcloudDlg::RedrawWindow();
 	CsteamcloudDlg::CenterWindow();
@@ -886,12 +991,6 @@ HCURSOR CsteamcloudDlg::OnQueryDragIcon()
 
 void CsteamcloudDlg::OnBnClickedExit()
 {
-	int starttime = GetTickCount64();
-	int maxwait = 5000; // timeout time to wait for threads to finish
-	while(active && ((GetTickCount64() - starttime) < maxwait))
-	{
-		Sleep(100); // Wait for finishing threads and actions
-	}
 	DestroyWindow();
 }
 
@@ -967,23 +1066,15 @@ int CsteamcloudDlg::OnCreate(LPCREATESTRUCT lpCreateStruct)
 void CsteamcloudDlg::OnDestroy()
 {
 	
-	if (init)
-	{
-		ShutdownWorkerProcess(false);
-		init = false;
+	m_closing = true;
+	if (m_actionThread.joinable()) m_actionThread.join();
+	if (StopWorker(true)) CleanWorkerDirectory();
+	else CloseHandle(m_workerProcess);
+	init = false;
+	MSG pending = {};
+	while (PeekMessageW(&pending, m_hWnd, WM_SHOW_ASYNC_MESSAGE, WM_SHOW_ASYNC_MESSAGE, PM_REMOVE)) {
+		delete reinterpret_cast<AsyncMessagePayload*>(pending.lParam);
 	}
-	m_RequestThreadEnabled = false;
-	m_ResponseThreadEnabled = false;
-	while(m_RequestThreadRunning)
-	{
-		Sleep(100); // Wait for threads to finish
-	}
-	while(m_ResponseThreadRunning)
-	{
-		Sleep(100); // Wait for threads to finish
-	}
-	ClosePipeHandles();
-	CloseWorkerProcessHandle();
 	CDialog::OnDestroy();
 	if (m_nidIconData.hWnd && m_nidIconData.uID > 0 && TrayIsVisible())
 	{
@@ -1338,209 +1429,23 @@ void CsteamcloudDlg::OnBnClickedConnect()
 		return;
 	}
 
-	thread([this, appid]() {
-	PostMessage(WM_CLEAR_LIST); // Clear the list before connecting
-
-	auto waitForPipeConnection = [&](ULONGLONG timeoutMs) -> bool {
-		ULONGLONG start = GetTickCount64();
-		while ((GetTickCount64() - start) < timeoutMs)
-		{
-			if (m_statusrequestpipe && m_statusresponsepipe)
-			{
-				return true;
-			}
-			Sleep(100);
-		}
-		return false;
-	};
-
-	auto probeWorkerStatus = [&]() -> bool {
-		std::string statusResponse;
-		if (!SendCommandAndReadResponse("status\n", 2000, statusResponse)) {
-			return false;
-		}
-		try {
-			auto parsed = json::parse(statusResponse);
-			if (!parsed.is_array() || parsed.empty()) return false;
-			std::string status = parsed[0].value("status", "");
-			return !status.empty();
-		}
-		catch (...) {
-			return false;
-		}
-	};
-
-	auto rememberRunningWorkerHandle = [&]() {
-		if (m_hWorkerProcess && m_hWorkerProcess != INVALID_HANDLE_VALUE) return;
-		DWORD pid = GetProcessPIDByName(L"steam-worker.exe");
-		if (pid != 0) {
-			HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
-			if (h != NULL && h != INVALID_HANDLE_VALUE) {
-				m_hWorkerProcess = h;
-			}
-		}
-	};
-
-	auto waitForReadyAfterStart = [&](ULONGLONG timeoutMs) -> bool {
-		if (!waitForPipeConnection(timeoutMs)) {
-			return false;
-		}
-		std::string output;
-		bool gotReady = false;
-		{
-			std::lock_guard<std::mutex> lock(m_pipeIoMutex);
-			gotReady = ReadFromPipeWithTimeout(timeoutMs, output);
-		}
-		return gotReady && output == "READY";
-	};
-
-	auto startWorkerFromPath = [&](const CString& workerPath) -> bool {
-		PROCESS_INFORMATION pi;
-		STARTUPINFOW si = { sizeof(si) };
-		if (!CreateProcessW(workerPath, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-			return false;
-		}
-		if (m_hWorkerProcess && m_hWorkerProcess != INVALID_HANDLE_VALUE) {
-			CloseHandle(m_hWorkerProcess);
-		}
-		m_hWorkerProcess = pi.hProcess;
-		CloseHandle(pi.hThread);
-		if (!waitForReadyAfterStart(10000)) {
-			TerminateProcess(m_hWorkerProcess, 1);
-			CloseHandle(m_hWorkerProcess);
-			m_hWorkerProcess = NULL;
-			return false;
-		}
-		return true;
-	};
-
-	bool workerAvailable = false;
-	if (waitForPipeConnection(1500) && probeWorkerStatus()) {
-		workerAvailable = true;
-		rememberRunningWorkerHandle();
-	}
-
-	if (!workerAvailable)
-	{
-		WCHAR modulePath[MAX_PATH] = { 0 };
-		if (GetModuleFileNameW(NULL, modulePath, MAX_PATH) > 0)
-		{
-			CString exePath(modulePath);
-			int slash = exePath.ReverseFind(L'\\');
-			if (slash > 0)
-			{
-				CString exeDir = exePath.Left(slash);
-				CString localWorkerPath = exeDir + L"\\steam-worker.exe";
-				if (PathFileExistsW(localWorkerPath))
-				{
-					workerAvailable = startWorkerFromPath(localWorkerPath);
-				}
-			}
-		}
-	}
-
-	if (!workerAvailable)
-	{
-		WCHAR tempPath[MAX_PATH];
-		if (!GetEnvironmentVariableW(L"TEMP", tempPath, MAX_PATH)) {
-			PostAsyncMessage(L"Error", L"Cannot get TEMP path.", MB_OK | MB_ICONERROR | MB_TOPMOST);
+	m_actionThread = std::thread([this, appid]() {
+		CString diagnostic;
+		init = ConnectWorker(appid, diagnostic);
+		if (init) {
+			PostMessage(WM_ENABLE_CONTROL);
+			PostMessage(WM_UPDATE_COMBOBOX);
 			EndAction();
+			PostMessage(WM_REQUEST_GETFILES);
 			return;
 		}
-		CString workerPath = CString(tempPath) + L"\\steam-worker.exe";
-		CString steamApiDll32Path = CString(tempPath) + L"\\steam_api.dll";
-		CString steamApiDll64Path = CString(tempPath) + L"\\steam_api64.dll";
-
-		if (PathFileExistsW(workerPath)) {
-			DeleteFileW(workerPath);
+		PostMessage(WM_DISABLE_CONTROL);
+		PostMessage(WM_CLEAR_LIST);
+		if (!m_closing) {
+			PostAsyncMessage(L"Worker connection", diagnostic, MB_OK | MB_ICONERROR | MB_TOPMOST);
 		}
-		if (PathFileExistsW(steamApiDll32Path)) {
-			DeleteFileW(steamApiDll32Path);
-		}
-		if (PathFileExistsW(steamApiDll64Path)) {
-			DeleteFileW(steamApiDll64Path);
-		}
-		if (!ExtractResourceToFile(AfxGetInstanceHandle(), MAKEINTRESOURCE(IDR_WORKER), RT_RCDATA, workerPath)) {
-			PostAsyncMessage(L"Error", L"Unable to extract steam-worker.exe!", MB_OK | MB_ICONERROR | MB_TOPMOST);
-			EndAction();
-			return;
-		}
-		workerAvailable = startWorkerFromPath(workerPath);
-	}
-
-	if (!workerAvailable)
-	{
-		PostAsyncMessage(L"Error", L"Unable to start or connect to steam-worker.", MB_OK | MB_ICONERROR | MB_TOPMOST);
 		EndAction();
-		return;
-	}
-
-	if (!waitForPipeConnection(4000) || !probeWorkerStatus())
-	{
-		PostAsyncMessage(L"Error", L"Worker pipe is connected, but status check failed.", MB_OK | MB_ICONERROR | MB_TOPMOST);
-		EndAction();
-		return;
-	}
-
-	Sleep(400); // Ensure the worker is ready to receive commands
-	std::wstring statusMessage;
-	if (!EnsureWorkerIdle(statusMessage)) {
-		PostAsyncMessage(L"Worker busy", statusMessage.c_str(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-		EndAction();
-		return;
-	}
-	// Send the connect command to the worker with the specified AppID
-	std::string cmd = "connect " + std::to_string(appid) + "\n";
-	string response;
-	if (!SendCommandAndReadResponse(cmd, 5000, response)) {
-		PostAsyncMessage(L"Error", L"Can't write to pipe.", MB_OK | MB_ICONERROR | MB_TOPMOST);
-		EndAction();
-		return;
-	}
-
-	try {
-		auto parsed = json::parse(response);
-		if (parsed.is_array() && parsed.size() > 0) {
-			std::string status = parsed[0].value("status", "");
-
-			if (status == "connected") {
-				
-				PostMessage(WM_ENABLE_CONTROL, 0, 0); // Enable controls after successful connection
-				PostMessage(WM_UPDATE_COMBOBOX, 0, 0); // Update the AppID combo box
-				init = true;
-				EndAction();
-				PostMessage(WM_REQUEST_GETFILES, 0, 0);
-				return;
-			}
-			else if (status == "SteamAPI_Init failed" || status == "SteamAPI not initialized") {
-				
-				PostMessage(WM_DISABLE_CONTROL, 0, 0); // Disable controls if initialization failed
-				PostMessage(WM_CLEAR_LIST, 0, 0); // Clear the file list
-				init = false;
-				EndAction();
-				PostAsyncMessage(L"SteamAPI Error", CString(CA2W(status.c_str())), MB_OK | MB_ICONERROR | MB_TOPMOST);
-				return;
-			}
-		}
-		// If we reach here, it means the response is not in the expected format
-		PostMessage(WM_DISABLE_CONTROL, 0, 0); // Disable controls if initialization failed
-		PostMessage(WM_CLEAR_LIST, 0, 0); // Clear the file list
-		init = false;
-		EndAction();
-		PostAsyncMessage(L"Worker Response", CString(CA2W(response.c_str())), MB_OK | MB_ICONERROR | MB_TOPMOST);
-		return;
-	}
-	catch (const std::exception& e) {
-		PostMessage(WM_DISABLE_CONTROL, 0, 0); // Disable controls if initialization failed
-		PostMessage(WM_CLEAR_LIST, 0, 0); // Clear the file list
-		init = false;
-		CString msg;
-		msg.Format(L"Error when parsing JSON: %S", e.what());
-		EndAction();
-		PostAsyncMessage(L"Error", msg, MB_OK | MB_ICONERROR | MB_TOPMOST);
-		return;
-	}
-	}).detach(); // Detach the thread to allow it to run independently
+	});
 }
 
 
@@ -1585,14 +1490,7 @@ void CsteamcloudDlg::OnBnClickedDelete()
 		}
 	}
 
-	thread([this, selectedNames]() {
-		std::wstring statusMessage;
-		if (!EnsureWorkerIdle(statusMessage)) {
-			PostAsyncMessage(L"Worker busy", statusMessage.c_str(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-			EndAction();
-			return;
-		}
-
+	m_actionThread = std::thread([this, selectedNames]() {
 		std::ostringstream cmd;
 		cmd << "delete ";
 		for (size_t i = 0; i < selectedNames.size(); ++i)
@@ -1604,7 +1502,6 @@ void CsteamcloudDlg::OnBnClickedDelete()
 		std::string output;
 		if (!SendCommandAndReadResponse(cmd.str(), 5000, output))
 		{
-			PostAsyncMessage(L"ERROR", L"Failed to send delete command to worker!", MB_OK | MB_ICONERROR | MB_TOPMOST);
 			EndAction();
 			return;
 		}
@@ -1637,7 +1534,7 @@ void CsteamcloudDlg::OnBnClickedDelete()
 		PostMessage(WM_CLEAR_LIST, 0, 0);
 		PostMessage(WM_REQUEST_GETFILES, 0, 0);
 		PostAsyncMessage(L"Delete result", result, MB_OK | MB_TOPMOST);
-	}).detach();
+	});
 }
 
 
@@ -1684,14 +1581,7 @@ void CsteamcloudDlg::OnBnClickedUpload()
 		return;
 	}
 
-	thread([this, entries]() {
-		std::wstring statusMessage;
-		if (!EnsureWorkerIdle(statusMessage)) {
-			PostAsyncMessage(L"Worker busy", statusMessage.c_str(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-			EndAction();
-			return;
-		}
-
+	m_actionThread = std::thread([this, entries]() {
 		std::ostringstream uploadCommand;
 		uploadCommand << "upload ";
 		for (size_t i = 0; i < entries.size(); ++i) {
@@ -1702,7 +1592,6 @@ void CsteamcloudDlg::OnBnClickedUpload()
 		std::string output;
 		if (!SendCommandAndReadResponse(uploadCommand.str(), 10000, output))
 		{
-			PostAsyncMessage(L"Error", L"Unable to write to pipe!", MB_OK | MB_ICONERROR | MB_TOPMOST);
 			EndAction();
 			return;
 		}
@@ -1745,7 +1634,7 @@ void CsteamcloudDlg::OnBnClickedUpload()
 			PostAsyncMessage(L"Upload results", msg, MB_OK | MB_TOPMOST);
 		}
 		PostMessage(WM_REQUEST_GETFILES, 0, 0);
-	}).detach();
+	});
 }
 
 
@@ -1807,14 +1696,7 @@ void CsteamcloudDlg::OnBnClickedDirupload()
 		return;
 	}
 
-	thread([this, entries]() {
-		std::wstring statusMessage;
-		if (!EnsureWorkerIdle(statusMessage)) {
-			PostAsyncMessage(L"Worker busy", statusMessage.c_str(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-			EndAction();
-			return;
-		}
-
+	m_actionThread = std::thread([this, entries]() {
 		std::ostringstream uploadCommand;
 		uploadCommand << "upload ";
 		for (size_t i = 0; i < entries.size(); i++)
@@ -1826,7 +1708,6 @@ void CsteamcloudDlg::OnBnClickedDirupload()
 		std::string response;
 		if (!SendCommandAndReadResponse(uploadCommand.str(), 10000, response))
 		{
-			PostAsyncMessage(L"Error", L"Unable to write to pipe!", MB_OK | MB_ICONERROR | MB_TOPMOST);
 			EndAction();
 			return;
 		}
@@ -1873,7 +1754,7 @@ void CsteamcloudDlg::OnBnClickedDirupload()
 
 		EndAction();
 		PostMessage(WM_REQUEST_GETFILES, 0, 0);
-	}).detach();
+	});
 }
 
 void CsteamcloudDlg::OnBnClickedDownload()
@@ -1934,14 +1815,7 @@ void CsteamcloudDlg::OnBnClickedDownload()
 		}
 	}
 
-	thread([this, cloudPaths, outputPaths, targetDirectory, count]() {
-		std::wstring statusMessage;
-		if (!EnsureWorkerIdle(statusMessage)) {
-			PostAsyncMessage(L"Worker busy", statusMessage.c_str(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-			EndAction();
-			return;
-		}
-
+	m_actionThread = std::thread([this, cloudPaths, outputPaths, targetDirectory, count]() {
 		std::stringstream ss;
 		ss << "download ";
 		for (int i = 0; i < count; ++i)
@@ -1966,7 +1840,6 @@ void CsteamcloudDlg::OnBnClickedDownload()
 		std::string response;
 		if (!SendCommandAndReadResponse(ss.str(), 10000, response))
 		{
-			PostAsyncMessage(L"Error", L"Unable to write to pipe", MB_OK | MB_ICONERROR | MB_TOPMOST);
 			EndAction();
 			return;
 		}
@@ -2010,62 +1883,7 @@ void CsteamcloudDlg::OnBnClickedDownload()
 			PostAsyncMessage(L"ERROR", L"Error on parsing JSON response.", MB_OK | MB_ICONERROR | MB_TOPMOST);
 		}
 		EndAction();
-	}).detach();
-}
-
-DWORD CsteamcloudDlg::GetProcessPIDByName(const wchar_t* name) //Search Process ID by Name
-{
-	PROCESSENTRY32 entry;
-	entry.dwSize = sizeof(PROCESSENTRY32);
-
-	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, NULL);
-
-	if (Process32First(snapshot, &entry) == TRUE)
-	{
-		while (Process32Next(snapshot, &entry) == TRUE)
-		{
-
-			if (_wcsicmp(entry.szExeFile, name) == 0)
-			{
-				CloseHandle(snapshot);
-				return entry.th32ProcessID;
-
-			}
-		}
-		CloseHandle(snapshot);
-		return NULL;
-	}
-	else
-	{
-		CloseHandle(snapshot);
-		return NULL;
-	}
-}
-
-void CsteamcloudDlg::KillAllSteamWorkerProcesses()
-{
-	const wchar_t* processName = L"steam-worker.exe";
-
-	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-	if (snapshot == INVALID_HANDLE_VALUE)
-		return;
-
-	PROCESSENTRY32 entry;
-	entry.dwSize = sizeof(PROCESSENTRY32);
-
-	if (Process32First(snapshot, &entry)) {
-		do {
-			if (_wcsicmp(entry.szExeFile, processName) == 0) {
-				HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, entry.th32ProcessID);
-				if (hProcess != NULL) {
-					TerminateProcess(hProcess, 1);
-					CloseHandle(hProcess);
-				}
-			}
-		} while (Process32Next(snapshot, &entry));
-	}
-
-	CloseHandle(snapshot);
+	});
 }
 
 void CsteamcloudDlg::OnBnClickedRefresh()
@@ -2083,26 +1901,24 @@ void CsteamcloudDlg::OnBnClickedRefresh()
 void CsteamcloudDlg::OnBnClickedDisconnect()
 {
 	if (!TryBeginAction()) return;
-	thread([this]() {
+	m_actionThread = std::thread([this]() {
 		if (!init) {
 			EndAction();
 			return;
 		}
 
-		std::wstring statusMessage;
-		if (!EnsureWorkerIdle(statusMessage)) {
-			PostAsyncMessage(L"Worker busy", statusMessage.c_str(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-			EndAction();
-			return;
-		}
-
 		init = false;
-		ShutdownWorkerProcess(true);
-		PostAsyncMessage(L"Info", L"Disconnected from Steam Cloud.", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+		if (StopWorker(true)) {
+			PostAsyncMessage(L"Info", L"Disconnected from Steam Cloud.", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+		}
+		else {
+			PostAsyncMessage(L"Worker shutdown", L"The worker is still shutting down.",
+				MB_OK | MB_ICONERROR | MB_TOPMOST);
+		}
 		PostMessage(WM_DISABLE_CONTROL, 0, 0);
 		PostMessage(WM_CLEAR_LIST, 0, 0);
 		EndAction();
-	}).detach();
+	});
 }
 
 
@@ -2405,120 +2221,3 @@ void CsteamcloudDlg::UpdateFileSizesDisplay()
 	}
 	SetDlgItemTextW(IDC_QUOTA, quotaText);
 }
-void CsteamcloudDlg::RequestPipeThread()
-{
-	while (m_RequestThreadEnabled)
-	{
-		m_RequestThreadRunning = true;
-		m_RequestThreadWaiting = true;
-		HANDLE requestPipe = CreateFileW(
-			L"\\\\.\\pipe\\SteamDlgRequestPipe",
-			GENERIC_WRITE,
-			0,
-			NULL,
-			OPEN_EXISTING,
-			0,
-			NULL);
-		if (requestPipe == INVALID_HANDLE_VALUE)
-		{
-			Sleep(100);
-			continue;
-		}
-		{
-			std::lock_guard<std::mutex> lock(m_pipeIoMutex);
-			if (m_hRequestPipe && m_hRequestPipe != INVALID_HANDLE_VALUE) {
-				CloseHandle(m_hRequestPipe);
-			}
-			m_hRequestPipe = requestPipe;
-		}
-		m_RequestThreadWaiting = false;
-		m_statusrequestpipe = true;
-
-		while (m_RequestThreadEnabled)
-		{
-			const char* ping = ".\n";
-			DWORD written = 0;
-			BOOL ok = TRUE;
-			if (m_pipeIoMutex.try_lock())
-			{
-				ok = WriteFile(m_hRequestPipe, ping, (DWORD)strlen(ping), &written, NULL);
-				m_pipeIoMutex.unlock();
-			}
-				 
-			if (!ok) {
-				DWORD err = GetLastError();
-				if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_NO_DATA || err == ERROR_INVALID_HANDLE) {
-					{
-						std::lock_guard<std::mutex> lock(m_pipeIoMutex);
-						if (m_hRequestPipe && m_hRequestPipe != INVALID_HANDLE_VALUE) {
-							CloseHandle(m_hRequestPipe);
-							m_hRequestPipe = INVALID_HANDLE_VALUE;
-						}
-					}
-					m_statusrequestpipe = false;
-					break;
-				}
-			}
-
-			Sleep(800);
-		}
-	}
-	m_RequestThreadRunning = false;
-}
-void CsteamcloudDlg::ResponsePipeThread()
-{
-	while (m_ResponseThreadEnabled)
-	{
-		m_ResponseThreadRunning = true;
-		m_ResponseThreadWaiting = true;
-		HANDLE responsePipe = CreateFileW(
-			L"\\\\.\\pipe\\SteamDlgResponsePipe",
-			GENERIC_READ,
-			0,
-			NULL,
-			OPEN_EXISTING,
-			0,
-			NULL);
-		if (responsePipe == INVALID_HANDLE_VALUE)
-		{
-			Sleep(100);
-			continue;
-		}
-		{
-			std::lock_guard<std::mutex> lock(m_pipeIoMutex);
-			if (m_hResponsePipe && m_hResponsePipe != INVALID_HANDLE_VALUE) {
-				CloseHandle(m_hResponsePipe);
-			}
-			m_hResponsePipe = responsePipe;
-		}
-		m_ResponseThreadWaiting = false;
-		m_statusresponsepipe = true;
-
-		while (m_ResponseThreadEnabled)
-		{
-			if (m_pipeIoMutex.try_lock())
-			{
-				DWORD available = 0;
-				BOOL ok = PeekNamedPipe(m_hResponsePipe, NULL, 0, NULL, &available, NULL);
-				m_pipeIoMutex.unlock();
-				if (!ok)
-				{
-					DWORD err = GetLastError();
-					if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_NO_DATA || err == ERROR_INVALID_HANDLE)
-					{
-						std::lock_guard<std::mutex> lock(m_pipeIoMutex);
-						if (m_hResponsePipe && m_hResponsePipe != INVALID_HANDLE_VALUE) {
-							CloseHandle(m_hResponsePipe);
-							m_hResponsePipe = INVALID_HANDLE_VALUE;
-						}
-						m_statusresponsepipe = false;
-						break;
-					}
-				}
-			}
-			Sleep(300);
-		}
-	}
-	m_ResponseThreadRunning = false;
-}
-
